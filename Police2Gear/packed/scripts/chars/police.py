@@ -215,7 +215,7 @@ def Init():
 		# evento de cambiazo efectivo y brutal!
 		SAct.SetAct("AddEventAtTime",SAct.GetAct("AnmTotalTime"))
 		SAct.SetAct("EventName","ActionFusionInit")
-		# SAct.SetAct("EventFunc","Police.GotGear")
+		SAct.SetAct("EventFunc","Police.ChangeToGear")
 		# SAct.SetAct("EventFunc","!Police2GearEnd")
 		SAct.SetAct("EventDiscardable",0)
 
@@ -279,10 +279,13 @@ def GetGear(EntityName):
 	# Scrap.AddScheduledFunc(changeTime, ChangeToGear, ())
 
 
-def ChangeToGear():
+def ChangeToGear(arg1, arg2, arg3):
+	log(arg1)
+	log(arg2)
+	log(arg3)
 	import Chars
-	# Chars.LoadRes("Gear")
-	# Scrap.UsrEntity(0).ActCtrl="Gear"
+	Chars.LoadRes("Gear")
+	Scrap.UsrEntity(0).ActCtrl="Gear"
 
 
 # def GetGear(EntityName):

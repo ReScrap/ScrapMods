@@ -71,7 +71,7 @@ Every folder is a separate mod.
 
 ## Mods structure
 
-There is 2 types of "configuration" of mod folder: *simple* and *with misc*
+There are two mod folder layouts: *simple* and *with custom text*
 
 ### Simple mod
 
