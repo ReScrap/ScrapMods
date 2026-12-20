@@ -1,4 +1,9 @@
 *.pyc
 bins/
 out/
-config.ps1
+build
+build.exe
+build.exe.old
+build.obj
+config.h
+compile_commands.json

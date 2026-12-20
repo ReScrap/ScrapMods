@@ -106,20 +106,8 @@ OutMapSkip      = OffLineGame and (UpperMap in OUTMAPS)
 InMapSkip       = OffLineGame and (UpperMap in INMAPS)
 
 ###### Preloading custom stuff ######
-Scrap.PreloadLibrary('Logger','Custom/Logger.pyc')
 
-import Logger
-logger = Logger.Logger('Loader')
-logger.info('Logger initialized')
-logger.debug(logger)
-
-logger.info('Preloading Blur Menu...')
-Scrap.PreloadLibrary('BlurMenu','Scorer/BlurMenu.pyc')
-logger.info('Blur Menu preloaded')
-
-logger.info('Preloading MyMenu...')
-Scrap.PreloadLibrary('MyMenu','Scorer/MyMenu.pyc')
-logger.info('MyMenu preloaded')
+Scrap.PreloadLibrary('Mods', 'Mods/Init.pyc')
 
 #Scrap.PreloadLibrary('QuickConsole','QuickConsole.pyc') # QuickConsole no es una libreria para el sistema
 
