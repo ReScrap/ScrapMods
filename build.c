@@ -4100,237 +4100,147 @@ static WalkAction stage_file(void *data, const char *path, const DirEntry *entry
 
 static const char *const languages[] = {"English.txt", "French.txt", "German.txt", "Italian.txt", "Russian.txt", "Spanish.txt"};
 
-typedef struct Mod {
-  char name[BUILD_NAME_MAX];
-  bool packed;
-  bool lua;
-  bool installed;
-  bool had_archive;
-  bool selected;
-  bool active;
-} Mod;
-
-static Mod    mods[BUILD_MAX_ENTRIES];
-static size_t mod_count;
-
-static Mod *get_mod(const char *name) {
-  LOG_TRACE("get_mod(\"%s\")", name);
-
-  for (const char *p = name; *p != '\0'; p++) {
-    if (!is_word_char(*p)) {
-      LOG_ERROR("Invalid mod name: %s", name);
-      return NULL;
-    }
+static bool replace_file(const char *src, const char *dst) {
+#ifdef _WIN32
+  if (MoveFileExA(src, dst, MOVEFILE_REPLACE_EXISTING)) {
+#else
+  if (rename(src, dst) == 0) {
+#endif
+    return true;
   }
 
-  for (size_t i = 0; i < mod_count; i++) {
-    if (strcmp(name, mods[i].name) == 0) {
-      return &mods[i];
-    }
-
-    if (mod_name_is(name, mods[i].name)) {
-      LOG_ERROR("Mod names differ only in case: %s and %s", name, mods[i].name);
-      return NULL;
-    }
-  }
-
-  if (mod_count == BUILD_MAX_ENTRIES || strlen(name) >= BUILD_NAME_MAX) {
-    LOG_ERROR("Too many mods or mod name too long: %s", name);
-    return NULL;
-  }
-
-  strcpy(mods[mod_count].name, name);
-  return &mods[mod_count++];
+  LOG_ERROR("Could not replace %s", dst);
+  return false;
 }
 
-static int compare_mods(const void *left, const void *right) {
-  const Mod *a = left;
-  const Mod *b = right;
+// A mod owns only the text between its two markers.
+static bool update_block(const char *path, const char *name, const char *source, bool lua) {
+  char begin[BUILD_NAME_MAX + sizeof("-- BEGIN SCRAPMODS ")];
+  char end[BUILD_NAME_MAX + sizeof("-- END SCRAPMODS ")];
+  char temp[BUILD_PATH_MAX];
 
-  // Preserve the order of previously installed translations.
-  bool a_logger = mod_name_is(a->name, "Logger");
-  bool b_logger = mod_name_is(b->name, "Logger");
-
-  if (a_logger != b_logger) {
-    return a_logger ? -1 : 1;
+  if (lua) {
+    snprintf(begin, sizeof(begin), "-- BEGIN SCRAPMODS %s", name);
+    snprintf(end, sizeof(end), "-- END SCRAPMODS %s", name);
+  } else {
+    snprintf(begin, sizeof(begin), "ScrapMods_%s_Begin\t1", name);
+    snprintf(end, sizeof(end), "ScrapMods_%s_End\t1", name);
   }
 
-  return strcmp(a->name, b->name);
-}
-
-static bool find_mods(bool installed) {
-  const char *dir = installed ? SCRAP_STATE : ".";
-
-  DirEntry entries[BUILD_MAX_ENTRIES];
-  int      count = list_dir(dir, entries);
-
-  if (count < 0) {
+  if (!mod_path(temp, sizeof(temp), "%s.scrapmods-tmp", path) || is_symlink(path) || is_symlink(temp)) {
     return false;
   }
 
-  for (int i = 0; i < count; i++) {
-    const char *name = entries[i].name;
+  FILE *in = fopen(path, "rb");
 
-    if (!entries[i].dir || name[0] == '.') {
-      continue;
-    }
+  if (in == NULL) {
+    LOG_ERROR("Could not open %s: %s", path, strerror(errno));
+    return false;
+  }
 
-    if (
-      !installed &&
-      (mod_name_is(name, mod_outdir) || mod_name_is(name, "out") || mod_name_is(name, "bins"))
-    ) {
-      continue;
-    }
+  char line[BUILD_LINE_MAX];
+  long before = -1;
+  long after  = -1;
+  long pos    = 0;
+  long sep    = 0;
+  bool whole  = true;
+  bool ok     = true;
 
-    char path[BUILD_PATH_MAX];
+  while (fgets(line, sizeof(line), in)) {
+    bool starts = whole;
+    whole = line_complete(in, line);
 
-    if (installed) {
-      if (!mod_path(path, sizeof(path), "%s/%s/managed", dir, name)) {
-        return false;
+    if (starts && whole && line_is(line, begin)) {
+      if (before >= 0) {
+        ok = false;
+        break;
       }
 
-      if (!is_fs(path, FS_FILE) || is_symlink(path)) {
-        continue;
+      before = sep;
+    } else if (starts && whole && line_is(line, end)) {
+      if (before < 0 || after >= 0) {
+        ok = false;
+        break;
       }
 
-      Mod *mod = get_mod(name);
-
-      if (mod == NULL || !mod_path(path, sizeof(path), "%s/%s/lua-only", dir, name)) {
-        return false;
-      }
-
-      // Older installs always had an archive.
-      mod->installed   = true;
-      mod->had_archive = !is_fs(path, FS_FILE);
-      continue;
+      after = ftell(in);
     }
 
-    if (!mod_path(path, sizeof(path), "%s/packed", name)) {
-      return false;
-    }
-
-    bool packed = is_fs(path, FS_DIR) && !is_symlink(path);
-
-    if (!mod_path(path, sizeof(path), "%s/init.lua", name)) {
-      return false;
-    }
-
-    bool lua = is_fs(path, FS_FILE) && !is_symlink(path);
-
-    if (!packed && !lua) {
-      continue;
-    }
-
-    Mod *mod = get_mod(name);
-
-    if (mod == NULL) {
-      return false;
-    }
-
-    mod->packed = packed;
-    mod->lua    = lua;
+    // Include the line break we added before the opening marker.
+    sep = pos + (long)strcspn(line, "\r\n");
+    pos = ftell(in);
   }
 
-  return true;
-}
-
-// Keep installed scripts and translations independent of edits to the sources.
-static bool save_mod_info(const BuildOptions *options, const Mod *mod) {
-  char dir[BUILD_PATH_MAX];
-  char src[BUILD_PATH_MAX];
-  char dst[BUILD_PATH_MAX];
-
-  if (
-    !mod_path(dir, sizeof(dir), "%s/.new-%s", SCRAP_STATE, mod->name) ||
-    !mod_remove(dir) || !ensure_dir(options, dir) ||
-    !path_join(dst, sizeof(dst), dir, "managed") || !save_file(dst, "", 0)
-  ) {
-    return false;
-  }
-
-  if (
-    !mod->packed &&
-    (!path_join(dst, sizeof(dst), dir, "lua-only") || !save_file(dst, "", 0))
-  ) {
-    return false;
-  }
-
-  if (
-    mod->lua && (
-      !mod_path(src, sizeof(src), "%s/%s.lua", mod_outdir, mod->name) ||
-      !path_join(dst, sizeof(dst), dir, "init.lua") ||
-      !copy_file(src, dst, false)
-    )
-  ) {
-    return false;
-  }
-
-  for (size_t i = 0; i < sizeof(languages) / sizeof(languages[0]); i++) {
-    if (
-      !mod_path(src, sizeof(src), "%s/lang/%s", mod->name, languages[i]) ||
-      !path_join(dst, sizeof(dst), dir, languages[i])
-    ) {
-      return false;
-    }
-
-    if (is_fs(src, FS_FILE) && !copy_file(src, dst, false)) {
-      return false;
-    }
-  }
-
-  return true;
-}
-
-static bool build_lua(const char *name) {
-  LOG_INFO("Building %s.lua", name);
-
-  char src[BUILD_PATH_MAX];
-  char dst[BUILD_PATH_MAX];
-
-  if (
-    !mod_path(src, sizeof(src), "%s/init.lua", name) ||
-    !mod_path(dst, sizeof(dst), "%s/%s.lua", mod_outdir, name) ||
-    is_symlink(dst)
-  ) {
-    return false;
-  }
-
-  FILE *in  = fopen(src, "rb");
-  FILE *out = in != NULL ? fopen(dst, "wb") : NULL;
-
-  bool ok = out != NULL &&
-            fprintf(out, "-- %s\r\ndo\r\n", name) >= 0 &&
-            copy_bytes(in, out, false) &&
-            fputs("\r\nend\r\n", out) >= 0;
-
-  if (in != NULL) {
+  if (!ok || ferror(in) || pos < 0 || (before >= 0 && after < 0)) {
+    LOG_ERROR("Cannot read the %s block in %s", name, path);
     fclose(in);
+    return false;
   }
 
-  if (out != NULL && fclose(out) != 0) {
-    ok = false;
+  if (before < 0 && source == NULL) {
+    fclose(in);
+    return true;
   }
 
-  if (!ok) {
-    LOG_ERROR("Could not build %s", dst);
+  if (before < 0) {
+    before = pos;
   }
 
-  return ok;
+  FILE *out = fopen(temp, "wb");
+
+  if (out == NULL) {
+    LOG_ERROR("Could not write %s: %s", temp, strerror(errno));
+    fclose(in);
+    return false;
+  }
+
+  rewind(in);
+
+  while (before > 0 && ok) {
+    size_t n = before < (long)sizeof(line) ? (size_t)before : sizeof(line);
+    ok = fread(line, 1, n, in) == n && fwrite(line, 1, n, out) == n;
+    before -= (long)n;
+  }
+
+  if (ok && source != NULL) {
+    FILE *part = fopen(source, "rb");
+
+    ok = part != NULL &&
+         fprintf(out, "\r\n%s\r\n%s", begin, lua ? "do\r\n" : "") >= 0 &&
+         copy_bytes(part, out, false) &&
+         fprintf(out, "\r\n%s%s\r\n", lua ? "end\r\n" : "", end) >= 0;
+
+    if (part != NULL) {
+      fclose(part);
+    }
+  }
+
+  if (ok && after >= 0) {
+    ok = fseek(in, after, SEEK_SET) == 0 && copy_bytes(in, out, false);
+  }
+
+  fclose(in);
+
+  if (fclose(out) != 0 || !ok || !replace_file(temp, path)) {
+    remove(temp);
+    LOG_ERROR("Could not update %s", path);
+    return false;
+  }
+
+  return true;
 }
 
-static bool build_archive(const char *name) {
+static bool build_archive(const char *name, const char *output) {
   LOG_INFO("Building %s.packed", name);
 
   char root[BUILD_PATH_MAX];
   char dir[BUILD_PATH_MAX];
   char temp[BUILD_PATH_MAX];
-  char output[BUILD_PATH_MAX];
 
   if (
     !path_join(root, sizeof(root), name, "packed") ||
     !path_join(dir, sizeof(dir), mod_work, "packed") ||
-    !path_join(temp, sizeof(temp), mod_work, "temp.packed") ||
-    !mod_path(output, sizeof(output), "%s/%s.packed", mod_outdir, name)
+    !path_join(temp, sizeof(temp), mod_work, "temp.packed")
   ) {
     return false;
   }
@@ -4353,462 +4263,157 @@ static bool build_archive(const char *name) {
     return false;
   }
 
-#ifdef _WIN32
-  if (!MoveFileExA(temp, output, MOVEFILE_REPLACE_EXISTING)) {
-    LOG_ERROR("Could not replace %s (error %lu)", output, GetLastError());
-    return false;
-  }
-#else
-  if (rename(temp, output) != 0) {
-    LOG_ERROR("Could not replace %s: %s", output, strerror(errno));
-    return false;
-  }
-#endif
-
-  return true;
-}
-
-// Stage everything under .scrapmods before replacing any game files.
-typedef struct Change {
-  char path[sizeof(SCRAP_STATE) + BUILD_NAME_MAX + sizeof("/.packed")];
-  bool replace;
-  bool saved;
-  bool moved;
-} Change;
-
-static Change changes[2 * BUILD_MAX_ENTRIES + 1 + sizeof(languages) / sizeof(languages[0])];
-static size_t change_count;
-
-static bool stage_change(const char *dir, const char *name, bool replace, bool managed) {
-  Change *change = &changes[change_count];
-  FsType  type   = strcmp(dir, SCRAP_STATE) == 0 ? FS_DIR : FS_FILE;
-
-  char backup[BUILD_PATH_MAX];
-
-  if (
-    !path_join(change->path, sizeof(change->path), dir, name) ||
-    !mod_path(backup, sizeof(backup), "%s.scrapmods-old", change->path)
-  ) {
-    return false;
-  }
-
-  if (
-    is_symlink(change->path) || is_symlink(backup) || is_fs(backup, FS_EXISTS) ||
-    (is_fs(change->path, FS_EXISTS) && (!managed || !is_fs(change->path, type)))
-  ) {
-    LOG_ERROR("Refusing to overwrite %s. Check for an existing install or backup", change->path);
-    return false;
-  }
-
-  change->replace = replace;
-  change_count++;
-  return true;
-}
-
-static bool apply_changes(void) {
-  char source[BUILD_PATH_MAX];
-  char backup[BUILD_PATH_MAX];
-  bool ok = true;
-
-  for (size_t i = 0; i < change_count; i++) {
-    Change *change = &changes[i];
-
-    mod_path(source, sizeof(source), "%s/.new-%s", SCRAP_STATE, path_basename(change->path));
-    mod_path(backup, sizeof(backup), "%s.scrapmods-old", change->path);
-
-    if (is_fs(change->path, FS_EXISTS)) {
-      change->saved = rename(change->path, backup) == 0;
-      ok            = change->saved;
-    }
-
-    if (ok && change->replace) {
-      change->moved = rename(source, change->path) == 0;
-      ok            = change->moved;
-    }
-
-    if (!ok) {
-      LOG_ERROR("Could not update %s: %s", change->path, strerror(errno));
-      break;
-    }
-  }
-
-  bool cleaned = true;
-
-  for (size_t i = change_count; i > 0; i--) {
-    Change *change = &changes[i - 1];
-
-    mod_path(source, sizeof(source), "%s/.new-%s", SCRAP_STATE, path_basename(change->path));
-    mod_path(backup, sizeof(backup), "%s.scrapmods-old", change->path);
-
-    if (ok) {
-      if (change->saved && !mod_remove(backup)) {
-        cleaned = false;
-      }
-    } else if (
-      (change->moved && rename(change->path, source) != 0) ||
-      (change->saved && rename(backup, change->path) != 0)
-    ) {
-      LOG_ERROR("Check %s and %s before retrying", change->path, backup);
-    }
-  }
-
-  return ok && cleaned;
-}
-
-static bool stage_archive(const char *name, bool installed, bool active) {
-  char archive[BUILD_NAME_MAX + sizeof(".packed")];
-  char src[BUILD_PATH_MAX];
-  char dst[BUILD_PATH_MAX];
-
-  if (
-    !mod_path(archive, sizeof(archive), "%s.packed", name) ||
-    !stage_change(SCRAP_MODS, archive, active, installed) ||
-    !path_join(src, sizeof(src), mod_outdir, archive) ||
-    !mod_path(dst, sizeof(dst), "%s/.new-%s", SCRAP_STATE, archive)
-  ) {
-    return false;
-  }
-
-  return !active || copy_file(src, dst, false);
-}
-
-// Only replace the suffix installed by ScrapMods. Keep the rest byte-for-byte.
-static bool update_text(FILE *src, FILE *dst, const char *name) {
-  char path[BUILD_PATH_MAX];
-
-  if (fseek(src, 0, SEEK_END) != 0) {
-    return false;
-  }
-
-  long base = ftell(src);
-
-  for (size_t i = mod_count; i > 0; i--) {
-    const Mod *mod = &mods[i - 1];
-
-    if (!mod->installed) {
-      continue;
-    }
-
-    if (!mod_path(path, sizeof(path), "%s/%s/%s", SCRAP_STATE, mod->name, name)) {
-      return false;
-    }
-
-    if (!is_fs(path, FS_FILE)) {
-      continue;
-    }
-
-    FILE *part = fopen(path, "rb");
-
-    if (part == NULL) {
-      return false;
-    }
-
-    long len = fseek(part, 0, SEEK_END) == 0 ? ftell(part) : -1;
-    bool ok  = len >= 0 && len <= base - 2 && fseek(part, 0, SEEK_SET) == 0;
-
-    if (ok) {
-      base -= len + 2;
-      ok    = fseek(src, base, SEEK_SET) == 0 && fgetc(src) == '\r' && fgetc(src) == '\n';
-    }
-
-    for (long j = 0; j < len && ok; j++) {
-      ok = fgetc(src) == fgetc(part);
-    }
-
-    fclose(part);
-
-    if (!ok) {
-      LOG_ERROR("Installed content changed in %s. Leaving it alone", name);
-      return false;
-    }
-  }
-
-  if (base < 0 || fseek(src, 0, SEEK_SET) != 0) {
-    return false;
-  }
-
-  char buffer[16384];
-
-  while (base > 0) {
-    size_t len = base > (long)sizeof(buffer) ? sizeof(buffer) : (size_t)base;
-
-    if (fread(buffer, 1, len, src) != len || fwrite(buffer, 1, len, dst) != len) {
-      return false;
-    }
-
-    base -= (long)len;
-  }
-
-  for (size_t i = 0; i < mod_count; i++) {
-    const Mod *mod = &mods[i];
-
-    if (!mod->active) {
-      continue;
-    }
-
-    const char *prefix = mod->selected ? ".new-" : "";
-
-    if (!mod_path(path, sizeof(path), "%s/%s%s/%s", SCRAP_STATE, prefix, mod->name, name)) {
-      return false;
-    }
-
-    if (!is_fs(path, FS_FILE)) {
-      continue;
-    }
-
-    FILE *part = fopen(path, "rb");
-
-    if (part == NULL) {
-      return false;
-    }
-
-    bool ok = fwrite("\r\n", 1, 2, dst) == 2 && copy_bytes(part, dst, false);
-
-    fclose(part);
-
-    if (!ok) {
-      return false;
-    }
-  }
-
-  return true;
-}
-
-static bool stage_text(const char *dir, const char *name) {
-  char path[BUILD_PATH_MAX];
-  char temp[BUILD_PATH_MAX];
-
-  bool changed = false;
-
-  for (size_t i = 0; i < mod_count && !changed; i++) {
-    const Mod *mod = &mods[i];
-
-    if (!mod->selected) {
-      continue;
-    }
-
-    if (
-      !mod_path(path, sizeof(path), "%s/%s/%s", SCRAP_STATE, mod->name, name) ||
-      !mod_path(temp, sizeof(temp), "%s/.new-%s/%s", SCRAP_STATE, mod->name, name)
-    ) {
-      return false;
-    }
-
-    changed = (mod->installed && is_fs(path, FS_FILE)) || (mod->active && is_fs(temp, FS_FILE));
-  }
-
-  if (!changed) {
-    return true;
-  }
-
-  if (
-    !stage_change(dir, name, true, true) ||
-    !path_join(path, sizeof(path), dir, name) ||
-    !mod_path(temp, sizeof(temp), "%s/.new-%s", SCRAP_STATE, name) || is_symlink(temp)
-  ) {
-    return false;
-  }
-
-  FILE *src = fopen(path, "rb");
-
-  if (src == NULL) {
-    LOG_ERROR("Could not open %s: %s", path, strerror(errno));
-    return false;
-  }
-
-  FILE *dst = fopen(temp, "wb");
-  bool  ok  = dst != NULL && update_text(src, dst, name);
-
-  fclose(src);
-
-  if (dst != NULL && fclose(dst) != 0) {
-    ok = false;
-  }
-
-  if (!ok) {
-    LOG_ERROR("Could not update %s", path);
-  }
-
-  return ok;
-}
-
-static bool clean_mods(const char *target) {
-  LOG_TRACE("clean_mods(\"%s\")", LOG_STR(target));
-
-  if (!path_is_inside(mod_outdir)) {
-    LOG_ERROR("Refusing to clean '%s': --outdir must be a folder inside the project", mod_outdir);
-    return false;
-  }
-
-  char path[BUILD_PATH_MAX];
-
-  for (size_t i = 0; i < mod_count; i++) {
-    if (!mods[i].selected) {
-      continue;
-    }
-
-    if (
-      !mod_path(path, sizeof(path), "%s/%s.packed", mod_outdir, mods[i].name) || !mod_remove(path) ||
-      !mod_path(path, sizeof(path), "%s/%s.lua", mod_outdir, mods[i].name) || !mod_remove(path)
-    ) {
-      return false;
-    }
-  }
-
-  if (target != NULL) {
-    return true;
-  }
-
-  return mod_remove(mod_work);
+  return replace_file(temp, output);
 }
 
 static bool build_mods(const BuildOptions *options, OptlyCommand *command) {
-  LOG_TRACE("build_mods(%p, %p)", (void *)options, (void *)command);
-
   OptlyPositional *arg = optly_get_positional(command, "mod");
 
-  const char *target = arg->count > 0 ? arg->values[0] : NULL;
+  const char *target    = arg->count ? arg->values[0] : NULL;
+  bool        install   = optly_flag_value_bool(command, "install");
+  bool        uninstall = optly_flag_value_bool(command, "uninstall");
+  bool        clean     = optly_flag_value_bool(command, "clean");
 
-  bool install    = optly_flag_value_bool(command, "install");
-  bool uninstall  = optly_flag_value_bool(command, "uninstall");
-  bool clean_only = optly_flag_value_bool(command, "clean");
-  bool deploy     = install || uninstall;
-
-  if (install + uninstall + clean_only > 1) {
+  if (install + uninstall + clean > 1) {
     LOG_ERROR("Choose one of --install, --uninstall or --clean");
-    return false;
-  }
-
-  if (!is_fs("build.c", FS_FILE)) {
-    LOG_ERROR("Run from the ScrapMods root");
     return false;
   }
 
   mod_outdir = options->outdir;
 
   if (
-    is_symlink(mod_outdir) ||
-    !path_join(mod_work, sizeof(mod_work), mod_outdir, "ScrapMods") ||
-    is_symlink(mod_work)
+    !is_fs("build.c", FS_FILE) || (clean && !path_is_inside(mod_outdir)) || is_symlink(mod_outdir) ||
+    !path_join(mod_work, sizeof(mod_work), mod_outdir, "ScrapMods") || is_symlink(mod_work)
   ) {
-    LOG_ERROR("Invalid output directory: %s", mod_outdir);
+    LOG_ERROR("Check the working directory and --outdir");
     return false;
   }
 
-  if (!uninstall && !find_mods(false)) {
+  if ((install || uninstall) && !is_fs(SCRAP_GAME "/Bin/Scrap.exe", FS_FILE)) {
+    LOG_ERROR("Check SCRAP_GAME: %s", SCRAP_GAME);
     return false;
   }
 
-  if (deploy) {
-    if (!is_fs(SCRAP_GAME "/Bin/Scrap.exe", FS_FILE)) {
-      LOG_ERROR("Check SCRAP_GAME: %s", SCRAP_GAME);
-      return false;
-    }
+  DirEntry entries[BUILD_MAX_ENTRIES];
+  int      count = list_dir(".", entries);
 
-    if (is_symlink(SCRAP_MODS) || is_symlink(SCRAP_LANGUAGE) || is_symlink(SCRAP_STATE)) {
-      LOG_ERROR("Invalid mod directory under %s", SCRAP_GAME);
-      return false;
-    }
-
-    if (is_fs(SCRAP_STATE, FS_DIR) && !find_mods(true)) {
-      return false;
-    }
+  if (count < 0) {
+    return false;
   }
 
-  qsort(mods, mod_count, sizeof(mods[0]), compare_mods);
+  for (int i = 0; i < count; i++) {
+    const char *name = entries[i].name;
 
-  for (size_t i = 0; i < mod_count; i++) {
-    Mod *mod = &mods[i];
-
-    bool matches = target == NULL || mod_name_is(target, mod->name);
-
-    mod->selected = matches && (uninstall ? mod->installed : (mod->packed || mod->lua));
-    mod->active   = mod->selected ? !uninstall : mod->installed;
-
-    if (!mod->selected) {
+    if (
+      !entries[i].dir || name[0] == '.' || (target && !mod_name_is(name, target)) ||
+      mod_name_is(name, mod_outdir) || mod_name_is(name, "out") || mod_name_is(name, "bins")
+    ) {
       continue;
     }
 
-    if (!register_target(mod->name)) {
+    char pack[BUILD_PATH_MAX];
+    char script[BUILD_PATH_MAX];
+    char archive[BUILD_PATH_MAX];
+    char lua[BUILD_PATH_MAX];
+
+    if (
+      !path_join(pack, sizeof(pack), name, "packed") ||
+      !path_join(script, sizeof(script), name, "init.lua") ||
+      !mod_path(archive, sizeof(archive), "%s/%s.packed", mod_outdir, name) ||
+      !mod_path(lua, sizeof(lua), "%s/%s.lua", mod_outdir, name)
+    ) {
+      return false;
+    }
+
+    bool packed  = is_fs(pack, FS_DIR);
+    bool has_lua = is_fs(script, FS_FILE);
+
+    if (!packed && !has_lua) {
+      continue;
+    }
+
+    for (const char *p = name; *p; p++) {
+      if (!is_word_char(*p)) {
+        LOG_ERROR("Invalid mod name: %s", name);
+        return false;
+      }
+    }
+
+    if (!register_target(name)) {
       return false;
     }
 
     if (options->dry_run) {
-      const char *action = clean_only ? "clean" : uninstall ? "uninstall" : install ? "install" : "build";
-
-      LOG_INFO("Would %s %s", action, mod->name);
-    }
-  }
-
-  if (built_count == 0) {
-    if (target != NULL) {
-      LOG_ERROR("No matching %s mod: %s", uninstall ? "installed" : "source", target);
-      return false;
-    }
-
-    LOG_INFO("Nothing to do");
-    return register_target("ScrapMods");
-  }
-
-  if (options->dry_run) {
-    return true;
-  }
-
-  if (clean_only) {
-    return clean_mods(target);
-  }
-
-  if (
-    deploy &&
-    (!ensure_dir(options, SCRAP_MODS) || !ensure_dir(options, SCRAP_STATE))
-  ) {
-    return false;
-  }
-
-  if (!ensure_dir(options, mod_work)) {
-    return false;
-  }
-
-  for (size_t i = 0; i < mod_count; i++) {
-    const Mod *mod = &mods[i];
-
-    if (!mod->selected) {
+      LOG_INFO("Would %s %s", clean ? "clean" : uninstall ? "uninstall" : install ? "install" : "build", name);
       continue;
     }
 
-    if (
-      (!uninstall && mod->packed && !build_archive(mod->name)) ||
-      (!uninstall && mod->lua && !build_lua(mod->name))
-    ) {
-      return false;
-    }
+    if (clean) {
+      if (!mod_remove(archive) || !mod_remove(lua)) {
+        return false;
+      }
 
-    if (!deploy) {
       continue;
     }
 
-    bool archive = install && mod->packed;
+    if (!uninstall) {
+      if (
+        !ensure_dir(options, mod_work) ||
+        (packed && !build_archive(name, archive)) ||
+        (has_lua && !copy_file(script, lua, false))
+      ) {
+        return false;
+      }
+    }
 
-    if (
-      ((archive || mod->had_archive) && !stage_archive(mod->name, mod->had_archive, archive)) ||
-      !stage_change(SCRAP_STATE, mod->name, mod->active, mod->installed) ||
-      (install && !save_mod_info(options, mod))
-    ) {
+    if (!install && !uninstall) {
+      continue;
+    }
+
+    if (has_lua && !update_block(SCRAP_GAME "/init.lua", name, install ? lua : NULL, true)) {
       return false;
+    }
+
+    for (size_t j = 0; j < sizeof(languages) / sizeof(languages[0]); j++) {
+      char src[BUILD_PATH_MAX];
+      char dst[BUILD_PATH_MAX];
+
+      if (
+        !mod_path(src, sizeof(src), "%s/lang/%s", name, languages[j]) ||
+        !path_join(dst, sizeof(dst), SCRAP_LANGUAGE, languages[j])
+      ) {
+        return false;
+      }
+
+      if (is_fs(src, FS_FILE) && !update_block(dst, name, install ? src : NULL, false)) {
+        return false;
+      }
+    }
+
+    if (packed) {
+      char dst[BUILD_PATH_MAX];
+
+      if (!mod_path(dst, sizeof(dst), "%s/%s.packed", SCRAP_MODS, name)) {
+        return false;
+      }
+
+      if (install) {
+        if (!ensure_dir(options, SCRAP_MODS) || !copy_file(archive, dst, false)) {
+          return false;
+        }
+      } else if (is_fs(dst, FS_FILE) && remove(dst) != 0) {
+        LOG_ERROR("Could not remove %s: %s", dst, strerror(errno));
+        return false;
+      }
     }
   }
 
-  if (!deploy) {
-    return true;
+  if (!built_count) {
+    LOG_ERROR("No matching mod: %s", target ? target : "all");
+    return false;
   }
 
-  for (size_t i = 0; i < sizeof(languages) / sizeof(languages[0]); i++) {
-    if (!stage_text(SCRAP_LANGUAGE, languages[i])) {
-      return false;
-    }
-  }
-
-  return stage_text(SCRAP_GAME, "init.lua") && apply_changes();
+  return !clean || target || options->dry_run || mod_remove(mod_work);
 }
 
 // end of business logic
