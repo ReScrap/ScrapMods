@@ -70,6 +70,7 @@ def LoadSirenActs():
 
 def Init():
 	import MakeChar, Init, string
+	global FusionTime
 
 	MakeChar.InitChar       ("Police")
 
@@ -96,7 +97,7 @@ def Init():
 	SAct.SetCls("VRadius",60)         # Radio de colision con el mundo
 	SAct.SetCls("SRadius",20)         # Radio de la capsula de soporte
 
-	SAct.SetCls("MinFallDist",20)     # tamaño maximo que acepta como escalon para las caidas
+	SAct.SetCls("MinFallDist",20)     # tama¿o maximo que acepta como escalon para las caidas
 
 
 
@@ -187,7 +188,7 @@ def Init():
 		SAct.SetAct("isLoop",0)
 		SAct.SetAct("PriorityLevel",200)
 
-		# evento de conversión de Policia en Gear
+		# evento de conversi¿n de Policia en Gear
 		SAct.SetAct("AddEventAtTime",0)
 		SAct.SetAct("EventName","FusionInit")
 		SAct.SetAct("EventFunc","!FXPoliceGearConversion")
@@ -206,14 +207,15 @@ def Init():
 		SAct.SetAct("isLoop",0)
 		SAct.SetAct("PriorityLevel",200)
 
-		# evento de conversión de Policia en Gear
+		# evento de conversi¿n de Policia en Gear
 		SAct.SetAct("AddEventAtTime",0)
 		SAct.SetAct("EventName","ActionFusionInit")
 		SAct.SetAct("EventFunc","!FXPoliceGearConversion")
 		SAct.SetAct("EventDiscardable",0)
 
 		# evento de cambiazo efectivo y brutal!
-		SAct.SetAct("AddEventAtTime",SAct.GetAct("AnmTotalTime"))
+		FusionTime = SAct.GetAct("AnmTotalTime")
+		SAct.SetAct("AddEventAtTime",FusionTime)
 		SAct.SetAct("EventName","ActionFusionInit")
 		SAct.SetAct("EventFunc","Police.ChangeToGear")
 		# SAct.SetAct("EventFunc","!Police2GearEnd")
@@ -261,6 +263,7 @@ def OnCreate(EntityName):
 
 def OnFreeResources():
 	import Fx
+	StopGearCamera()
 
 	Scrap.SetDebrisSys(FXPoliceStealFile,0,0,0,1,0,0,Fx.FXPOLICESTEAL)
 	Scrap.SetDebrisSys(FXPoliceGearConversionFile,0,0,0,1,0,0,Fx.FXPOLICEGEARCONVERSION)
@@ -272,20 +275,154 @@ def AbortSiren(EntityName,EventName,Time):
 	if char.ActChan1:
 		char.Action = "SirenEnd" #cuchuflon!
 
+FusionCam = None
+
 def GetGear(EntityName):
+	import Init
 	me = Scrap.GetEntity(EntityName)
+	if Init.Outdoor or not me or me.UsrControl != 0 or me.Action == "ActionFusion":
+		return
+
 	me.Action = "ActionFusion"
-	# changeTime = Scrap.GetTime() + SAct.GetAct("AnmTotalTime") + 0.1
-	# Scrap.AddScheduledFunc(changeTime, ChangeToGear, ())
+	if me.Action == "ActionFusion":
+		try:
+			StartGearCamera(me)
+		except Exception:
+			StopGearCamera()
+			log("Skipping Gear camera: " + str(sys.exc_info()[1]))
 
 
-def ChangeToGear(arg1, arg2, arg3):
-	log(arg1)
-	log(arg2)
-	log(arg3)
+def StartGearCamera(me):
+	global FusionCam
+	cam = Scrap.GetEntity(Scrap.GetCam(0))
+	if not cam or not cam.IsType("FCam") or cam.FreeCam or cam.Target != me.Name:
+		return
+
+	# Measure the Gear camera relative to the floor without spawning another character.
+	model = Scrap.CreateEntity("PoliceGearCamera",0,0,0,"Obj")
+	if not model:
+		return
+	try:
+		model.SetModel("Models/Chars/Gear/Gear.M3D")
+		x,y,z = model.CamTgt
+		height = model.NodePos_DC_Root[1] - model.NodePos_DC_Floor[1]
+	finally:
+		model.Del()
+
+	target = x,y+height-me.FloorDist,z
+	FusionCam = me.Name,cam.Name,me.CamTgt,cam.AddTurn,cam.CamDist,cam.CamAng,cam.Fov,target
+	MoveGearCamera(Scrap.GetTime())
+
+
+def MoveGearCamera(start=None):
+	if not FusionCam:
+		return
+
+	name,camera,offset,turn,dist,angle,fov,target = FusionCam
+	me = Scrap.GetEntity(name)
+	cam = Scrap.GetEntity(camera)
+	if not me or me.Life <= 0 or me.UsrControl != 0 or (start is not None and me.Action != "ActionFusion"):
+		StopGearCamera()
+		return
+	if not cam or Scrap.GetCam(0) != camera or cam.Target != name or cam.FreeCam:
+		StopGearCamera()
+		return
+
+	now = Scrap.GetTime()
+	t = 1.0
+	if start is not None:
+		t = min(1.0,max(0.0,(now-start)/FusionTime))
+	s = t*t*(3.0-2.0*t)
+
+	# Gear.Init sets CamDist, CamAng and FOV to 400, -5 and 100.
+	me.CamTgt   = SVec.Add(offset,SVec.Prod(SVec.Sub(target,offset),s))
+	cam.AddTurn = turn + 360.0*s
+	cam.CamDist = dist + (400.0-dist)*s
+	cam.CamAng  = angle + (-5.0-angle)*s
+	cam.Fov     = fov + (100.0-fov)*s
+
+	if start is not None:
+		Scrap.AddScheduledFunc(now+0.001,MoveGearCamera,(start,),"PoliceGearCamera")
+
+
+def StopGearCamera():
+	global FusionCam
+	if not FusionCam:
+		return
+
+	name,camera,offset,turn,dist,angle,fov,target = FusionCam
+	FusionCam = None
+	me = Scrap.GetEntity(name)
+	cam = Scrap.GetEntity(camera)
+	if me and me.ActCtrl == "Police":
+		me.CamTgt = offset
+	if cam:
+		cam.AddTurn = turn
+		if cam.Target == name:
+			cam.CamDist = dist
+			cam.CamAng  = angle
+			cam.Fov     = fov
+
+
+def ChangeToGear(EntityName,EventName,Time):
+	# Let the animation callback return before removing its owner.
+	log("Fusion ended: " + EntityName)
+	Scrap.AddScheduledFunc(Scrap.GetTime()+0.01, EquipGear, (EntityName,))
+	if FusionCam:
+		Scrap.DeleteScheduledFuncs("PoliceGearCamera")
+		MoveGearCamera()
+
+
+def EquipGear(EntityName):
+	try:
+		CreateGear(EntityName)
+	finally:
+		StopGearCamera()
+
+
+def CreateGear(EntityName):
 	import Chars
+	me = Scrap.UsrEntity(0)
+	if not me or me.Name != EntityName or me.ActCtrl != "Police" or me.Life <= 0:
+		return
+
+	if EntityName == "PlayerZ":
+		PlName = "Player0"
+	else:
+		PlName = "PlayerZ"
+
+	if Scrap.GetEntity(PlName):
+		log("Already in use: " + PlName)
+		return
+
+	log("Loading Gear")
 	Chars.LoadRes("Gear")
-	Scrap.UsrEntity(0).ActCtrl="Gear"
+	if not SAct.GetClass("Gear"):
+		log("Gear class unavailable")
+		return
+
+	# The conversion effect still uses nodes from the Police model.
+	log("Creating Gear: " + PlName)
+	me.UsrControl = -1
+	gear = Chars.CreateMainChar(PlName,"Gear",me.Pos,me.Ang)
+	if not gear:
+		me.UsrControl = 0
+		log("Could not create Gear")
+		return
+
+	gear.Life    = me.Life
+	gear.Energy  = me.Energy
+	gear.ViewAng = me.ViewAng
+
+	me.Active  = 0
+	me.ActCtrl = ""
+	me.Del()
+	Chars.DiscardRes("Police")
+
+	Chars.SetOnFloor(gear)
+	gear.ForceAction = "PostFusion"
+	Scrap.SetSaveVar("Char","Gear")
+	log("Gear ready: " + gear.Name)
 
 
 # def GetGear(EntityName):
@@ -529,4 +666,4 @@ def OnEndOfSpeech():
 				ch.ForceAction        = "ActionNPC"
 				ch.ForceDefLoop       = "ActionNPC"
 			ch.SelectedEntity  = Scrap.UsrEntity(0).Name
-                                                                                                              
+

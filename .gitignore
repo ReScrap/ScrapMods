@@ -7,3 +7,4 @@ build.exe.old
 build.obj
 config.h
 compile_commands.json
+.luarc.json
