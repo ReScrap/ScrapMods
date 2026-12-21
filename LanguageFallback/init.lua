@@ -1,49 +1,62 @@
-do
-  patch_python({ name = "^[Mm]enu" }, function(name, path, code)
-    local new_code
-    local nl = code:find("\r\n", 1, true) and "\r\n" or "\n"
+patch_python({ name = "^string$" }, function(_, path, source)
+  print("[LanguageFallback] patching " .. path)
+  return source .. [==[
 
-    local n_y2
-    new_code, n_y2 = code:gsub(
-      "backfunc, YStart=MainMenuYStart%)",
-      "backfunc, YStart=MainMenuYStart - 45)"
-    )
+import Scrap
+_lf_game = Scrap
 
-    local n_y1
-    new_code, n_y1 = new_code:gsub(
-      "backfunc, YStart=MainMenuYStart %+ 25%)",
-      "backfunc, YStart=MainMenuYStart)"
-    )
+def _lf_load_english():
+    table = {}
+    for path in ("Language/English.txt", "../Language/English.txt"):
+        try:
+            f = open(path, "r")
+        except IOError:
+            continue
+        try:
+            for line in f.readlines():
+                pos = find(line, "\t")
+                if pos > 0:
+                    value = line[pos+1:]
+                    while value[-1:] == "\n" or value[-1:] == "\r":
+                        value = value[:-1]
+                    table[lower(line[:pos])] = value
+        finally:
+            f.close()
+        return table
+    _lf_game.Print("[LanguageFallback] Cannot read Language/English.txt\n")
+    return table
 
-    local n_entry
-    new_code, n_entry = new_code:gsub(
-      '(\n([ \t]*)%[Scrap%.GetLangStr%("Menu_Multiplayer"%),"PCMenu%.MultiPlayerMenu"%],)',
-      '%1' .. nl .. '%2["Mods", "Menu.ModsMenu"],'
-    )
+_lf_english = None
 
-    local n_handler = 0
+def _lf_lookup(key):
+    global _lf_english
+    if not key:
+        return ""
 
-    if n_entry > 0 then
-      new_code = new_code .. nl .. table.concat({
-        "",
-        "# ==== ScrapModLoader: Mods menu ====",
-        "def ModsMenu(id, control):",
-        "\tStartNewMenu(id)",
-        "\toptions = (",
-        '\t\t["No mods installed yet", "Menu.DummyFunc"],',
-        '\t\t[Scrap.GetLangStr("Menu_Back"), "Menu.MainMenu"],',
-        "\t)",
-        '\tVerticalMenu(id, "Mods", options, "Menu.MainMenu", YStart=SubMenuYStart)',
-        "\tDrawBackSubMenu(id)",
-        "",
-      }, nl)
+    text = _lf_game._lf_original(key)
 
-      n_handler = 1
-    end
+    if text:
+        return text
 
-    print(string.format(
-      "[patch] %s (%s): yshift=%d/%d entry=%d handler=%d",
-      name, path, n_y1, n_y2, n_entry, n_handler))
-    return new_code
-  end)
-end
+    folded = lower(key)
+
+    if _lf_english is None:
+        _lf_english = _lf_load_english()
+
+    text = _lf_english.get(folded, "")
+
+    if text:
+        return text
+
+    if folded[:8] == "credits_" or folded[:8] == "station_":
+        return ""
+
+    return "[" + key + "]"
+
+if not hasattr(_lf_game, "_lf_original"):
+    _lf_game._lf_original = _lf_game.GetLangStr
+
+_lf_game.GetLangStr = _lf_lookup
+_lf_game.Print("[LanguageFallback] installed (exact lookup)\n")
+]==]
+end)
